@@ -1,0 +1,40 @@
+name: Archive articles
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/archive.yml', 'scripts/archive.py', 'scripts/test_archive.py']
+
+permissions:
+  contents: write
+concurrency:
+  group: daily-archive
+  cancel-in-progress: false
+jobs:
+  archive:
+    if: github.repository == 'Simbadada/jinjiancheng-site' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts
+      - run: python3 scripts/archive.py
+      - name: Save additions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -- assets/articles.json '*.html'
+          if git diff --cached --quiet; then
+            echo 'No new articles.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git diff --cached --stat >> "$GITHUB_STEP_SUMMARY"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m '归档新增文章并更新目录'
+          gh auth setup-git
+          git push origin HEAD:main
