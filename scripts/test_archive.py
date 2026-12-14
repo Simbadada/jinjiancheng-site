@@ -84,3 +84,29 @@ class ArchiveTests(unittest.TestCase):
     def test_duplicate(self):
         self.rows = self.before[:1]
         self.assertEqual(self.scan(), {})
+
+    def test_comment_backfill(self):
+        from archive import COMMENTS, RECORD, merge_comments, refresh_comments
+        entry = next(x for x in self.before if x['u']=='jinjiancheng-2026-12-09.html')
+        page = Path(entry['u']).read_text()
+        block = COMMENTS.search(page)[0]
+        rows = RECORD.findall(block)
+        author = next(x for x in rows if 'is-author' in x)
+        second = author.replace('cmt-text">', 'cmt-text">新的评论')
+        upstream = page.replace(rows[0], rows[0] + second + second).replace(rows[-1], '')
+        upstream = upstream.replace('赞 234', '赞 900')
+        changed, count, total = merge_comments(page, upstream)
+        self.assertEqual((count, total), (2, len(rows)+2))
+        self.assertIn(rows[-1], changed)
+        self.assertEqual(merge_comments(changed, upstream)[1], 0)
+        self.assertEqual(merge_comments(changed, '<article></article>')[0], changed)
+        self.assertEqual(changed.partition('<section class="comments')[0],
+                         page.partition('<section class="comments')[0])
+        empty = page.replace(block, '<section class="comments comments-empty"></section>')
+        self.assertEqual(merge_comments(empty, page)[1], len(rows))
+        changes = {}
+        src = {CAT:json.dumps([entry]), entry['u']:upstream}
+        self.assertEqual(refresh_comments(src.__getitem__, changes), 2)
+        self.assertEqual(refresh_comments(src.__getitem__, changes), 0)
+        for index in ['all.html', 'jinjiancheng.html']:
+            self.assertIn(f'{total} 留言', changes[index].split(entry['u'],1)[1].split('</a>',1)[0])

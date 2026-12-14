@@ -5,9 +5,8 @@ import json
 from html.parser import HTMLParser
 from pathlib import Path
 import re
-import time
-from urllib.request import Request, urlopen
-from urllib.error import URLError
+import subprocess
+import tempfile
 
 UPSTREAM = 'mingyuezhixin-glitch/jinjiancheng-site'
 CAT = 'assets/articles.json'
@@ -17,20 +16,6 @@ AUTHORS['玄机Sir'] = 'dichanxuanji'
 ROW = re.compile(r'<a class="row" data-ch="[^"]+" href="([^"]+)">.*?</a>', re.S)
 URL = re.compile(r'[\w-]+-(\d{4}-\d\d-\d\d)(?:-\d+)?\.html', re.ASCII)
 esc = html.escape
-
-
-def fetch(url):
-    for attempt in range(3):
-        try:
-            with urlopen(Request(url, headers={'User-Agent': 'article-archive'}), timeout=35) as response:
-                data = response.read(8_000_001)
-                if not data or len(data) > 8_000_000:
-                    raise ValueError('Unexpected source size')
-                return data.decode('utf-8-sig')
-        except (URLError, TimeoutError):
-            if attempt == 2:
-                raise
-            time.sleep(2 ** attempt)
 
 
 def text(fragment):
@@ -280,19 +265,143 @@ def plan(remote):
     return {**additions, **indexes(read, local, counts, channels)}
 
 
-def main():
-    sha = json.loads(fetch(f'https://api.github.com/repos/{UPSTREAM}/commits/main'))['sha']
-    if not re.fullmatch('[0-9a-f]{40}', sha):
-        raise ValueError('Invalid upstream revision')
-    print('Source:', sha)
-    changes = plan(lambda p:fetch(f'https://raw.githubusercontent.com/{UPSTREAM}/{sha}/{p}'))
+COMMENTS = re.compile(r'<section class="comments(?: [^"]*)?">.*?</section>', re.S)
+RECORD = re.compile(r'<div class="cmt(?: [^"]*)?">.*?<div class="cmt-text">.*?</div>\s*</div>\s*</div>', re.S)
+
+
+def comment_ids(rows):
+    """Match repeated replies by occurrence, ignoring order, region and like count."""
+    seen = {}
+    for r in rows:
+        name = re.search(r'<span class="cmt-name[^"]*">(.*?)</span>', r, re.S)
+        message = section(r, '<div class="cmt-text">', '</div>')
+        key = (text(name[1]) if name else '', 'is-author' in r.split('>')[0],
+               ' '.join(text(message).split()), tuple(re.findall(r'<img [^>]*src="(?:https?:)?([^"]+)"', message)))
+        seen[key] = seen.get(key, 0) + 1
+        yield key, seen[key]
+
+
+def merge_comments(page, source):
+    old, incoming = COMMENTS.search(page), COMMENTS.search(source)
+    if not incoming or (old and old[0] == incoming[0]):
+        return page, 0, 0
+    previous = RECORD.findall(old[0]) if old else []
+    fresh = RECORD.findall(incoming[0])
+    if len(fresh) != incoming[0].count('class="cmt-main"') or (
+            old and len(previous) != old[0].count('class="cmt-main"')):
+        raise ValueError('Unknown comment layout')
+    saved = dict(zip(comment_ids(previous), previous))
+    # Insert after the nearest surviving predecessor. Never remove or edit old rows.
+    at = None
+    new = {}
+    for key, record in zip(comment_ids(fresh), fresh):
+        if key in saved:
+            at = key
+        else:
+            new.setdefault(at, []).append(clean(record))
+    delta = sum(map(len, new.values()))
+    if not delta:
+        return page, 0, 0
+    total = len(saved) + delta
+    if previous:
+        merged = old[0]
+        ids = iter(saved)
+        def insert(m):
+            return m[0] + ''.join(new.get(next(ids), []))
+        merged = RECORD.sub(insert, merged)
+        marker = '<div class="cmt-list">'
+        if marker not in merged:
+            raise ValueError('Missing comment list')
+        merged = merged.replace(marker, marker + ''.join(new.get(None, [])), 1)
+        merged = re.sub(r'共\s*\d+\s*条(?: · 累计 [^<]+)?', f'共 {total} 条', merged, count=1)
+    else:
+        merged = '<section class="comments">' + clean(incoming[0].split('>', 1)[1].rsplit('</section>', 1)[0]) + '</section>'
+    if len(RECORD.findall(merged)) != total:
+        raise ValueError('Comment verification failed')
+    if old:
+        page = page[:old.start()] + merged + page[old.end():]
+    else:
+        if '</article>' not in page:
+            raise ValueError('Missing article')
+        page = page.replace('</article>', merged + '</article>', 1)
+    return page, delta, total
+
+
+def refresh_comments(remote, changes):
+    def read(name):
+        return changes[name] if name in changes else Path(name).read_bytes().decode('utf8')
+
+    sources = json.loads(remote(CAT))
+    local = json.loads(read(CAT))
+    by_title = {}
+    for entry in local:
+        if entry['c'] in NAMES and URL.fullmatch(entry['u']):
+            by_title.setdefault((entry['d'], entry['t'].strip()), []).append(entry)
+    counts, increments = {}, {}
+    for row in sources:
+        matches = by_title.get((row['d'], row['t'].strip()), [])
+        if not matches:
+            continue
+        entry = next((x for x in matches if x['u'] == row['u']), matches[0])
+        name, channel = entry['u'], entry['c']
+        page, source = read(name), remote(row['u'])
+        first, second = original_link(page), original_link(source)
+        if first and second and first != second:
+            continue
+        page, delta, total = merge_comments(page, source)
+        if delta:
+            changes[name] = page
+            counts[name] = total
+            increments[channel] = increments.get(channel, 0) + delta
+    if not counts:
+        return 0
+
+    def update_badge(match):
+        if match[1] not in counts:
+            return match[0]
+        badge = f'<span class="tag tag-cmt">{counts[match[1]]} 留言</span>'
+        row = re.sub(r'<span class="tag tag-cmt">.*?</span>', '', match[0])
+        return row.replace('</span></a>', badge+'</span></a>')
+
+    for key in ['all', *increments]:
+        name = key + '.html'
+        changes[name] = ROW.sub(update_badge, read(name))
+    shelves = read('shelves.html')
+    for c, n in increments.items():
+        shelves = bump(shelves, f'<b>{NAMES[c]}</b><span>[0-9]+ 篇 · ([0-9]+) 条留言', n)
+    changes['shelves.html'] = shelves
+    total = sum(increments.values())
+    changes['index.html'] = bump(read('index.html'), r'<b>(\d+)</b><span>条读者留言', total)
+    return total
+
+
+def sync(source):
+    def remote(path):
+        p = source / path
+        if p.is_symlink() or not p.resolve().is_relative_to(source.resolve()) or p.stat().st_size > 8_000_000:
+            raise ValueError('Unexpected upstream file')
+        return p.read_bytes().decode('utf-8-sig')
+
+    changes = plan(remote)
+    added = {name for name in changes if URL.fullmatch(name)}
+    extra = refresh_comments(remote, changes)
     for name, content in changes.items():
         path = Path(name)
         if path.is_symlink():
             raise ValueError('Unexpected symbolic link')
-        with path.open('xb' if URL.fullmatch(name) else 'wb') as stream:
+        with path.open('xb' if name in added else 'wb') as stream:
             stream.write(content.encode('utf-8'))
-    print('New articles:', sum(bool(URL.fullmatch(f)) for f in changes))
+    print('New articles:', len(added))
+    print('Additional comments on archived articles:', extra)
+
+
+def main():
+    # One shallow snapshot avoids a separate network request for every article.
+    with tempfile.TemporaryDirectory() as temp:
+        subprocess.run(['git', 'clone', '-q', '--depth=1', '--branch=main', '--no-tags',
+                        f'https://github.com/{UPSTREAM}.git', temp], check=True)
+        print('Source:', subprocess.check_output(['git','-C',temp,'rev-parse','HEAD'],text=True).strip())
+        sync(Path(temp))
 
 
 if __name__ == '__main__':
