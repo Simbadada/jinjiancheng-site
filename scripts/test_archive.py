@@ -110,3 +110,19 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(refresh_comments(src.__getitem__, changes), 0)
         for index in ['all.html', 'jinjiancheng.html']:
             self.assertIn(f'{total} 留言', changes[index].split(entry['u'],1)[1].split('</a>',1)[0])
+
+    def test_nested_and_legacy(self):
+        from archive import COMMENTS, RECORD, merge_comments, embedded_comments
+        page = Path('jinjiancheng-2026-09-29.html').read_text()
+        block = COMMENTS.search(page)[0]
+        self.assertEqual(len(RECORD.findall(block)), block.count('class="cmt-main"'))
+        empty = page.replace(block, '<section class="comments comments-empty"></section>')
+        merged, count, total = merge_comments(empty, page)
+        self.assertEqual(count, block.count('class="cmt-main"'))
+        self.assertEqual(merge_comments(merged, page)[1], 0)
+        page = Path('jinjiancheng-2025-05-03.html').read_text()
+        self.assertTrue(embedded_comments(page))
+        newer = page.replace('<h3>评论区</h3>', '<h3>评论区</h3><h4>新读者</h4><p>补录</p>')
+        merged, count, _ = merge_comments(page, newer)
+        self.assertEqual(count, 1)
+        self.assertEqual(merge_comments(merged, newer)[1], 0)

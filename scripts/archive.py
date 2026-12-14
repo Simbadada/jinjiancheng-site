@@ -266,7 +266,7 @@ def plan(remote):
 
 
 COMMENTS = re.compile(r'<section class="comments(?: [^"]*)?">.*?</section>', re.S)
-RECORD = re.compile(r'<div class="cmt(?: [^"]*)?">.*?<div class="cmt-text">.*?</div>\s*</div>\s*</div>', re.S)
+RECORD = re.compile(r'<div class="cmt(?: [^"]*)?">.*?<div class="cmt-text">.*?</div>\s*</div>(?:\s*</div>)?', re.S)
 
 
 def comment_ids(rows):
@@ -281,23 +281,50 @@ def comment_ids(rows):
         yield key, seen[key]
 
 
+def embedded_comments(source):
+    """Older exports sometimes put the discussion at the end of div.prose."""
+    part = re.search(r'<h3>(?:留言区|评论区)</h3>(.*?)</div>', source, re.S)
+    if not part:
+        return []
+    result = []
+    for name, body in re.findall(r'<h[34]>([^\n]*?)</h[34]>(.*?)(?=<h[34]>|$)', part[1], re.S):
+        likes = re.match(r'\s*<p>(赞\s*\d+)</p>', body)
+        badge = ''
+        if likes:
+            badge = f'<span class="cmt-like">{likes[1]}</span>'
+            body = body[likes.end():]
+        if not text(body):
+            continue
+        author = ' is-author' if text(name) in ('作者', '金渐成 作者') else ''
+        result.append(f'<div class="cmt{author}"><div class="cmt-main"><div class="cmt-head">'
+                      f'<span class="cmt-name">{esc(text(name))}</span>{badge}</div>'
+                      f'<div class="cmt-text">{body}</div></div></div>')
+    return result
+
+
 def merge_comments(page, source):
     old, incoming = COMMENTS.search(page), COMMENTS.search(source)
-    if not incoming or (old and old[0] == incoming[0]):
+    if not incoming or (old and old[0] == incoming[0] and not embedded_comments(source)):
         return page, 0, 0
     previous = RECORD.findall(old[0]) if old else []
     fresh = RECORD.findall(incoming[0])
     if len(fresh) != incoming[0].count('class="cmt-main"') or (
             old and len(previous) != old[0].count('class="cmt-main"')):
         raise ValueError('Unknown comment layout')
+    # Treat nested author replies as separate records without altering saved markup.
+    fresh = [r + '</div>' if not re.search(r'</div>\s*</div>\s*</div>$', r) else r for r in fresh]
     saved = dict(zip(comment_ids(previous), previous))
+    legacy = set(comment_ids(embedded_comments(page)))
+    existing = set(comment_ids(fresh))
+    fresh += [r for k,r in zip(comment_ids(embedded_comments(source)), embedded_comments(source))
+              if k not in existing]
     # Insert after the nearest surviving predecessor. Never remove or edit old rows.
     at = None
     new = {}
     for key, record in zip(comment_ids(fresh), fresh):
         if key in saved:
             at = key
-        else:
+        elif key not in legacy:
             new.setdefault(at, []).append(clean(record))
     delta = sum(map(len, new.values()))
     if not delta:
@@ -315,7 +342,9 @@ def merge_comments(page, source):
         merged = merged.replace(marker, marker + ''.join(new.get(None, [])), 1)
         merged = re.sub(r'共\s*\d+\s*条(?: · 累计 [^<]+)?', f'共 {total} 条', merged, count=1)
     else:
-        merged = '<section class="comments">' + clean(incoming[0].split('>', 1)[1].rsplit('</section>', 1)[0]) + '</section>'
+        merged = (f'<section class="comments"><div class="comments-head"><h2>读者留言</h2>'
+                  f'<span>共 {total} 条</span></div><div class="cmt-list">' +
+                  ''.join(new[None]) + '</div></section>')
     if len(RECORD.findall(merged)) != total:
         raise ValueError('Comment verification failed')
     if old:
